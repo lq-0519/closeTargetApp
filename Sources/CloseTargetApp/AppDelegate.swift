@@ -79,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             item.target = self
             item.representedObject = action.rawValue
-            item.isEnabled = activePowerAction == nil && !radioRecovery.isBusy && radioRecovery.pendingRecord == nil
+            item.isEnabled = activePowerAction == nil && !radioRecovery.isHandlingRadios && radioRecovery.pendingRecord == nil // 拔线准备中禁止重复发起电源动作。
             item.image = NSImage(systemSymbolName: action.systemImageName, accessibilityDescription: nil)
             menu.addItem(item)
         }
@@ -107,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if radioRecovery.pendingRecord != nil {
             let restoreItem = NSMenuItem(title: "恢复 Wi-Fi 和蓝牙", action: #selector(restoreRadios), keyEquivalent: "")
             restoreItem.target = self
-            restoreItem.isEnabled = activePowerAction == nil && !radioRecovery.isBusy
+            restoreItem.isEnabled = activePowerAction == nil && !radioRecovery.isHandlingRadios // 自动关闭全部结束后再允许手动恢复。
             menu.addItem(restoreItem)
         }
 
@@ -129,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let quitItem = NSMenuItem(title: "退出 CloseTargetApp", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
-        quitItem.isEnabled = activePowerAction == nil && !radioRecovery.isBusy
+        quitItem.isEnabled = activePowerAction == nil && !radioRecovery.isHandlingRadios // 等待恢复记录落盘后再允许退出。
         menu.addItem(quitItem)
 
         statusItem?.menu = menu
@@ -137,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func performPowerActionFromMenu(_ sender: NSMenuItem) {
         guard
-            activePowerAction == nil, !radioRecovery.isBusy, radioRecovery.pendingRecord == nil,
+            activePowerAction == nil, !radioRecovery.isHandlingRadios, radioRecovery.pendingRecord == nil, // 回调执行时重新检查拔线准备状态。
             let rawValue = sender.representedObject as? String,
             let action = PowerAction(rawValue: rawValue)
         else {
@@ -225,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        guard activePowerAction == nil, !radioRecovery.isBusy else { return }
+        guard activePowerAction == nil, !radioRecovery.isHandlingRadios else { return } // 避免退出时打断拔线准备。
         Task { @MainActor in
             if radioRecovery.pendingRecord != nil {
                 await radioRecovery.restoreManually()

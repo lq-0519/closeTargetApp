@@ -70,7 +70,7 @@ actor WiFiPowerController: WiFiPowerControlling {
             for attempt in 0..<6 {
                 try Task.checkCancellation()
                 if interface.powerOn() == enabled {
-                    logger.info("Wi-Fi interface=\(interfaceName, privacy: .public) power=\(enabled)")
+                    logger.notice("Wi-Fi 接口=\(interfaceName, privacy: .public) 确认电源开启=\(enabled)") // 保留驱动读回值，便于分别核对睡前关闭和亮屏恢复。
                     return
                 }
                 if attempt < 5 {

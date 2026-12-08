@@ -71,7 +71,7 @@ actor BluetoothPowerController: BluetoothPowerControlling {
         for attempt in 0..<26 {
             try Task.checkCancellation()
             if (get() != 0) == enabled {
-                logger.info("Bluetooth power=\(enabled)")
+                logger.notice("蓝牙确认电源开启=\(enabled)") // 持久记录蓝牙驱动确认的状态，与 Wi-Fi 结果逐项对应。
                 return
             }
             if attempt < 25 { try await Task.sleep(nanoseconds: 200_000_000) }

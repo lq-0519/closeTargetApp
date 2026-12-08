@@ -10,7 +10,7 @@ struct LidSleepPolicy {
     /// 系统是否把合盖视为睡眠请求，外接显示器继续工作时通常为 false。
     private var causesSleep: Bool
     /// 新的合盖请求只能被一次即将睡眠事件消费，防止维护睡眠重复触发。
-    private var pendingClose = false
+    private(set) var pendingClose = false // 允许睡前决策日志记录标记被消费前的值。
 
     /// 启动时读取当前状态作为基线，不把“启动时盖子已关闭”误当作新合盖。
     init(closed: Bool, causesSleep: Bool) {
@@ -43,7 +43,7 @@ final class SystemSleepMonitor {
     /// 盖子状态变化回调，额外携带“合盖是否导致睡眠”以排除外接显示器工作模式。
     var onLidChange: ((Bool, Bool) -> Void)?
     /// 即将睡眠回调；必须调用给定完成函数，完成函数具有幂等保护。
-    var onWillSleep: ((@escaping () -> Void) -> Void)?
+    var onWillSleep: ((String?, @escaping () -> Void) -> Void)? // 附上本轮睡眠原因，重复或无法确认时传空。
     /// 驱动恢复完成时通知恢复协调器，但这个通知本身不代表屏幕亮起。
     var onDidWake: (() -> Void)?
     /// 注册失败时显示状态，不能静默声称合盖自动化可用。
@@ -58,6 +58,8 @@ final class SystemSleepMonitor {
     private var lidPort: IONotificationPortRef?
     /// IOPMrootDomain 的服务引用。
     private var rootService: io_service_t = 0
+    /// 最近处理的系统睡眠周期，过滤注册表中由上一轮睡眠留下的原因。
+    private var lastSleepUUID: String? // 启动时保存现有周期作为基线。
     /// 合盖通知注册令牌。
     private var lidNotifier: io_object_t = 0
     /// IOPM.h 合盖通知：sys_iokit | err_sub(13) | 0x100，数值由当前 SDK 验证。
@@ -111,6 +113,7 @@ final class SystemSleepMonitor {
             }
         }, context, &lidNotifier)
         guard status == KERN_SUCCESS else { failRegistration(); return }
+        lastSleepUUID = rootString("SleepWakeUUID") // 启动时上轮睡眠留下的原因不能用于本轮判断。
         logger.info("System sleep and lid notifications registered")
     }
 
@@ -122,8 +125,12 @@ final class SystemSleepMonitor {
             IOAllowPowerChange(powerConnection, identifier)
         case Self.willSleepMessage:
             acknowledgements.insert(identifier)
+            let uuid = rootString("SleepWakeUUID") // 读取系统为这次睡眠分配的周期号。
+            let reason = uuid != nil && uuid != lastSleepUUID ? rootString("Last Sleep Reason") : nil // 只接受新周期的原因。
+            lastSleepUUID = uuid ?? lastSleepUUID // 临时缺值时保留已消费周期。
+            logger.notice("即将睡眠 回执=\(identifier) 周期=\(uuid ?? "未知", privacy: .public) 本轮原因=\(reason ?? "未知或重复", privacy: .public)") // 持久记录回调到达时间与原因。
             if let onWillSleep {
-                onWillSleep { [weak self] in self?.acknowledge(identifier) }
+                onWillSleep(reason) { [weak self] in self?.acknowledge(identifier) } // 使用同一个回执等待无线关闭完成。
             } else {
                 acknowledge(identifier)
             }
@@ -131,6 +138,11 @@ final class SystemSleepMonitor {
         default: break
         }
     }
+
+    /// 从已注册的根电源域读取睡眠周期或原因；系统未发布时返回空值。
+    private func rootString(_ key: String) -> String? { // 避免解析命令输出或轮询日志。
+        IORegistryEntryCreateCFProperty(rootService, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String // 按字符串类型检查内核属性。
+    } // 电源属性读取结束。
 
     /// 一次请求至多确认一次，避免系统事件和处理超时都完成时重复使用旧通知标识。
     private func acknowledge(_ identifier: Int) {
