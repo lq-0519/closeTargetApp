@@ -18,10 +18,6 @@ struct LidSleepPolicy {
         self.causesSleep = causesSleep
     }
 
-    /// 开盖或系统允许合盖继续工作时，盖子策略不阻止正常唤醒后的恢复。
-    /// 此值不代表电脑已经醒来；调用方仍须检查亮屏事件和显示器状态，排除后台 DarkWake。
-    var permitsUserWake: Bool { !closed || !causesSleep }
-
     /// 物理合盖或关闭外接工作模式才形成请求；开盖立即撤销未进入睡眠的请求。
     mutating func update(closed: Bool, causesSleep: Bool) {
         if closed && causesSleep && (!self.closed || !self.causesSleep) { pendingClose = true }
@@ -58,6 +54,11 @@ final class SystemSleepMonitor {
     private var lidPort: IONotificationPortRef?
     /// IOPMrootDomain 的服务引用。
     private var rootService: io_service_t = 0
+    /// 读取当前电源域的图形能力，用于区分能驱动显示器的正常唤醒与仅运行后台任务的唤醒。
+    var graphicsAvailable: Bool { // 无需等待屏幕通知，按恢复判定当时的电源状态读取。
+        guard rootService != 0, let capabilities = IORegistryEntryCreateCFProperty(rootService, "System Capabilities" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else { return false } // 缺少读数时等待亮屏或解锁等明确事件。
+        return capabilities.uint32Value & UInt32(kIOPMSystemCapabilityGraphics) != 0 // 核实系统当前具备显示输出能力。
+    } // 图形电源状态读取结束。
     /// 最近处理的系统睡眠周期，过滤注册表中由上一轮睡眠留下的原因。
     private var lastSleepUUID: String? // 启动时保存现有周期作为基线。
     /// 合盖通知注册令牌。

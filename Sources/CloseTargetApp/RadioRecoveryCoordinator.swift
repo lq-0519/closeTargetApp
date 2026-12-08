@@ -97,7 +97,7 @@ final class RadioRecoveryCoordinator {
     /// 总开关实时查询入口，关闭总开关不阻断已存在的恢复任务。
     private let isEnabled: () -> Bool
     /// 仅检查显示器是否正常亮起，不扫描网络。
-    private let displayIsAwake: () -> Bool
+    private let displayIsAwake: (_ externalOnly: Bool) -> Bool // 合盖时只接受外屏，开盖时任一实际亮屏均可。
     /// 原子保存到原有 Application Support 文件，保持升级兼容。
     private let recordURL: URL
     /// 消费物理合盖边沿，排除闲置睡眠与后台维护睡眠。
@@ -110,20 +110,22 @@ final class RadioRecoveryCoordinator {
     private var dockState: DockConnection? // 无法读取硬件时保留未知。
     /// 见过接电且有物理外屏的工位后保持到拔线完成，跨越只拔了一根线的中间状态。
     private var wasDocked = false // 启动在裸机电池模式时不会触发关闭。
-    /// 收到真正的睡眠通知后只允许正常亮屏解除限制，独立拔线不要求先睡一轮。
-    private var awaitingScreenWake = false // 防止后台维护唤醒重新打开无线。
+    /// 从系统即将睡眠到收到唤醒期间禁止恢复，避免睡前仍亮着的屏幕撤销刚完成的关闭。
+    private var sleepInProgress = false // 系统唤醒只结束睡前阶段，恢复还须核实可见屏幕。
     /// 同一关闭任务可能被拔线与多次系统睡眠回调共用，系统回执统一按时放行。
     private var sleepCompletions: [() -> Void] = [] // 仅保存尚未确认的睡眠回调。
     /// 仅在两个无线开关都已确认关闭时记录任务号，部分失败在后续睡眠通知中可重试。
     private var closedRecordID: UUID? // 避免误把已落盘的恢复记录当成关闭成功。
-    /// AppKit 屏幕和唤醒通知令牌。
-    private var observers: [NSObjectProtocol] = []
+    /// 一并保存通知中心和令牌，退出时从各自的中心注销唤醒、屏幕配置及解锁监听。
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = [] // 工作区、应用和分布式通知分别投递。
     /// 必须观察到真正睡眠或加载旧凭据，才能由正常唤醒恢复。
     private var recoveryArmed = false
-    /// 新睡眠清除该标记，后台唤醒即使显示状态滞后也不能恢复。
-    private var screenWakeObserved = false
+    /// 亮屏、解锁或登录项加载待恢复记录后置位，每次系统即将睡眠都清除。
+    private var screenWakeObserved = false // 普通系统唤醒本身不会置位。
     /// 合并正常唤醒通知，仅保留一个恢复任务。
     private var recoveryTask: Task<Void, Never>?
+    /// 外屏协商或解锁通知可能早于驱动更新，每次事件只允许一组短期复核。
+    private var wakeRecheckTask: Task<Void, Never>? // 新睡眠、成功启动恢复或退出时取消。
     /// 合盖睡眠前的短期关闭任务，可因时间预算用尽取消。
     private var preparationTask: Task<Void, Never>? { didSet { onStateChange?() } } // 从创建准备任务起同步更新菜单可用性。
     /// 合盖关闭的处理预算，默认八秒；离线验证可注入短预算覆盖超时和迟到回调。
@@ -145,7 +147,7 @@ final class RadioRecoveryCoordinator {
          recordURL: URL? = nil, isEnabled: @escaping () -> Bool = { true },
          initialLidState: (closed: Bool, causesSleep: Bool)? = nil,
          preparationBudgetNanoseconds: UInt64 = 8_000_000_000,
-         displayIsAwake: @escaping () -> Bool = RadioRecoveryCoordinator.hasAwakeDisplay) {
+         displayIsAwake: @escaping (Bool) -> Bool = RadioRecoveryCoordinator.hasAwakeDisplay) { // 可按是否限定外屏注入亮屏查询。
         self.wifi = wifi; self.bluetooth = bluetooth; self.isEnabled = isEnabled
         self.recordURL = recordURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("CloseTargetApp/wifi-recovery.json")
@@ -164,19 +166,17 @@ final class RadioRecoveryCoordinator {
     /// 注册事件而非常驻计时器；普通启动没有待恢复记录时不会操作无线设备。
     func start() {
         guard observers.isEmpty else { return }
-        let center = NSWorkspace.shared.notificationCenter
-        observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.restoreIfAwake() }
-        })
-        observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.screensDidWake() }
-        })
+        let workspace = NSWorkspace.shared.notificationCenter // 工作区投递系统唤醒及显示器亮屏事件。
+        observe(NSWorkspace.didWakeNotification, in: workspace) { [weak self] in self?.didWake("工作区系统唤醒") } // 普通唤醒仍须核实显示器状态。
+        observe(NSWorkspace.screensDidWakeNotification, in: workspace) { [weak self] in self?.didWake("屏幕亮起", userVisible: true) } // 亮屏是用户可见的唤醒证据。
+        observe(Notification.Name("com.apple.screenIsUnlocked"), in: DistributedNotificationCenter.default()) { [weak self] in self?.didWake("会话解锁", userVisible: true) } // 登录窗口解锁提供独立于亮屏通知的恢复机会。
+        observe(NSApplication.didChangeScreenParametersNotification, in: .default) { [weak self] in self?.restoreIfAwake("显示配置变化", recheck: true) } // 外屏开始实际输出时重新核实，配置变化本身不代表已唤醒。
         monitor.onLidChange = { [weak self] in self?.lidChanged(closed: $0, causesSleep: $1) }
         monitor.onWillSleep = { [weak self] reason, complete in // 由同一决策入口消费合盖通知和本轮系统睡眠原因。
             guard let self else { complete(); return }
             self.systemWillSleep(reason: reason, complete: complete) // 等待关闭任务结束后再确认睡眠。
         }
-        monitor.onDidWake = { [weak self] in self?.restoreIfAwake() }
+        monitor.onDidWake = { [weak self] in self?.didWake("系统电源唤醒") } // 驱动恢复后核实物理连接和亮屏状态。
         monitor.onError = { [weak self] in self?.report($0) }
         monitor.start()
         dockMonitor.onChange = { [weak self] event in self?.dockChanged(event) } // 硬件或供电任一变化都重读完整状态。
@@ -184,12 +184,18 @@ final class RadioRecoveryCoordinator {
         dockChanged("启动基线") // 识别已经在使用的工位，不把启动在电池上当成拔线。
         initializeIfEnabled()
         if let storageError { report(storageError) }
-        restoreIfAwake()
     }
+
+    /// 将不同通知中心的回调统一交给主线程，并保留对应的注销位置。
+    private func observe(_ name: Notification.Name, in center: NotificationCenter, perform: @escaping @MainActor () -> Void) { // 保证恢复记录与硬件回调串行更新。
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in MainActor.assumeIsolated { perform() } } // 只消费通知，不持有系统传入的对象。
+        observers.append((center, token)) // 停止监听时向原中心退订。
+    } // 通知注册结束。
 
     /// 退出时保留凭据并放行任何未完成的睡眠通知，不在系统关机中重新打开设备。
     func stop() {
-        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        observers.forEach { $0.0.removeObserver($0.1) } // 逐个撤销原通知中心的注册。
+        wakeRecheckTask?.cancel(); wakeRecheckTask = nil // 停止后不再重试读取显示状态。
         observers.removeAll(); monitor.stop()
         dockMonitor.stop() // 在释放协调器前停止物理显示和供电通知。
         finishSleepNotifications() // 清除已由监听器放行的回执。
@@ -218,8 +224,6 @@ final class RadioRecoveryCoordinator {
         lidPolicy.update(closed: closed, causesSleep: causesSleep)
         logger.notice("合盖回调 合盖=\(closed) 合盖可睡眠=\(causesSleep) 待合盖标记=\(self.lidPolicy.pendingClose)") // 记录回调顺序和提前或迟到的合盖标记。
         dockChanged("合盖回调") // 开盖或快速拔线时也使用最新物理连接状态。
-        // 接入外接屏后可能保持合盖；策略变化与亮屏通知无论先后到达，都应重新检查恢复。
-        if lidPolicy.permitsUserWake { restoreIfAwake() }
     }
 
     /// 通过工位历史和当前三项条件识别拔线，重复通知复用原任务，不对音频设备注册监听。
@@ -227,6 +231,7 @@ final class RadioRecoveryCoordinator {
         guard let state = DockConnectionMonitor.snapshot() else { // 读取失败时不能认定物理外屏已移除。
             dockState = nil // 开盖以外的恢复也需等待有效状态。
             logger.notice("工位回调 来源=\(event, privacy: .public) 跳过：硬件状态未知") // 记录缺失信号。
+            restoreIfAwake(event, recheck: true) // 开盖解锁可以独立恢复，合盖时短暂等待外屏状态就绪。
             return // 保留上次工位历史供下一次事件复核。
         } // 已获取电源与真实外屏数量。
         let changed = dockState != state // 同一批硬件重复通知只记录一次快照变化。
@@ -245,7 +250,7 @@ final class RadioRecoveryCoordinator {
                 logger.notice("跳过工位关闭：已开盖或未开启无线管理") // 便于区分状态变化和执行关闭。
             } // 拔线条件已经完成判断。
         } // 即使当前不触发关闭，也可能刚接回了外屏。
-        restoreIfAwake() // 接回物理外屏时重新检查正常恢复条件。
+        restoreIfAwake(event, recheck: !lidPolicy.closed || state.externalDisplays > 0) // 开盖或重新接屏时给显示链路留出就绪时间。
     } // 工位状态决策结束。
 
     /// 软件操作先保存两个设备原状态，再关闭；失败由调用方回滚并取消电源操作。
@@ -308,7 +313,8 @@ final class RadioRecoveryCoordinator {
         logger.notice("睡眠决策 原因=\(reason ?? "未知或重复", privacy: .public) 合盖=\(closed) 原标记=\(hadEdge) 曾接工位=\(self.wasDocked) 外屏=\(state?.externalDisplays ?? -1) 供电=\(String(describing: state?.onBattery), privacy: .public) 管理=\(enabled) 来源=\(trigger?.rawValue ?? "无", privacy: .public) 已有记录=\(self.pendingRecord != nil)") // 保留按时间排序的完整决策依据。
         let interruptedSoftware = pendingRecord?.requestSent == true ? nil : onUnrequestedSleep?()
         requestWatchdog?.cancel(); screenWakeObserved = false; recoveryTask?.cancel()
-        awaitingScreenWake = true // 从这一刻起，只有正常亮屏才能自动恢复。
+        sleepInProgress = true // 睡前暂时可读的旧亮屏状态不能触发恢复。
+        wakeRecheckTask?.cancel(); wakeRecheckTask = nil // 上一轮唤醒的延迟复核不能跨过新的睡眠。
         sleepCompletions.append(complete) // 即便拔线任务先开始，系统也要等该任务完成。
         beginPreparation(trigger: trigger, interruptedSoftware: interruptedSoftware) // 合盖睡眠和拔线通知统一执行工位复核。
     } // 真正睡眠的事件处理结束。
@@ -335,7 +341,7 @@ final class RadioRecoveryCoordinator {
             guard let self else { return } // 停止监听时会统一放行剩余回执。
             defer {
                 self.preparationTimeout?.cancel(); self.preparationTimeout = nil
-                self.preparationTask = nil; self.finishSleepNotifications(); self.restoreIfAwake() // 放行睡眠并照顾快速重新接入。
+                self.preparationTask = nil; self.finishSleepNotifications(); self.restoreIfAwake("睡前准备结束") // 放行睡眠并照顾快速重新接入。
             }
             await interruptedRecovery?.value
             await interruptedSoftware?.value
@@ -413,32 +419,89 @@ final class RadioRecoveryCoordinator {
         if record.trigger == .undocked && dockState?.isDetached == true { wasDocked = false } // 两项关闭成功后才消费工位历史，快速重新接回的工位基线继续有效。
     }
 
-    /// 正常恢复必须有亮屏事件和实时亮屏；合盖来源允许开盖或转入系统认可的合盖工作模式。
-    private var canRestoreNormally: Bool {
-        if pendingRecord?.trigger == .undocked { // 独立拔线也可能尚未真正睡眠就重新回到工位。
-            let userDisplay = !lidPolicy.closed || ((dockState?.externalDisplays ?? 0) > 0 && lidPolicy.permitsUserWake) // 排除无物理外屏时的占位显示。
-            return recoveryArmed && !awaitingScreenWake && userDisplay && displayIsAwake() // 真正睡过时必须先收到亮屏事件。
-        } // 历史记录和普通合盖沿用既有恢复条件。
-        return recoveryArmed && screenWakeObserved && displayIsAwake() && (pendingRecord?.trigger != .lid || lidPolicy.permitsUserWake) // 软件菜单与原有合盖行为保持兼容。
-    }
+    /// 每次按当前物理状态判定，返回首个阻止自动恢复的条件；启动恢复和两次设备写入使用相同规则。
+    private func wakeBlocker(for record: RadioRecoveryRecord) -> String? { // 返回空值才允许自动操作无线。
+        guard recoveryArmed else { return "尚未确认睡眠或拔线" } // 软件请求提交前仍可能撤销。
+        guard !sleepInProgress else { return "系统即将睡眠，尚未收到唤醒" } // 防止用睡前的残留屏幕状态打开无线。
+        if record.trigger == .software { // 软件菜单沿用正常亮屏或登录后恢复的语义。
+            guard screenWakeObserved else { return "等待亮屏或会话解锁" } // 普通系统电源回调也可能来自后台唤醒。
+            return displayIsAwake(false) ? nil : "显示器尚未亮起" // 保留实际可显示条件。
+        } // 以下处理合盖睡眠和工位拔线。
+        let closed = SystemSleepMonitor.lidState()?.closed ?? lidPolicy.closed // 开盖与解锁先后到达时使用实际盖子状态。
+        if closed { // 合盖办公必须有实际已接入的外屏。
+            guard let dock = DockConnectionMonitor.snapshot() else { return "合盖，物理外屏状态未知" } // 驱动协商期间稍后再读。
+            guard dock.externalDisplays > 0 else { return "合盖，未连接物理外屏" } // 已装包时即便后台唤醒也保持无线关闭。
+        } // 开盖后无需等待工位硬件就绪。
+        guard displayIsAwake(closed) else { return closed ? "物理外屏已接入，外屏尚未亮起" : "已开盖，显示器尚未亮起" } // 合盖时内屏及残留的在线状态不能代替外屏亮起。
+        guard screenWakeObserved || monitor.graphicsAvailable else { return "未收到亮屏或解锁，系统图形输出尚未就绪" } // 漏发亮屏通知时用正常图形供电和实际亮屏共同确认。
+        return nil // 当前已经有用户可见的显示输出。
+    } // 睡眠与显示条件复核结束。
 
-    /// 合并重复唤醒事件，后台 DarkWake 不建立恢复任务；关闭总开关也允许完成旧恢复。
-    func restoreIfAwake() {
-        guard pendingRecord != nil, canRestoreNormally, !isBusy, preparationTask == nil, recoveryTask == nil else { return }
-        recoveryTask = Task { [weak self] in
-            guard let self else { return }
-            await self.restore(automatic: true)
-            self.recoveryTask = nil
-            // 取消的旧任务完成期间可能收到新的开盖事件，重新检查以免漏掉恢复。
-            if Task.isCancelled { self.restoreIfAwake() }
-        }
-    }
+    /// 记录工作区、电源服务或登录窗口送达的唤醒，只将明确亮屏或解锁视作用户可见事件。
+    private func didWake(_ event: String, userVisible: Bool = false) { // 普通电源唤醒仍可能只是后台维护。
+        sleepInProgress = false // 收到唤醒后才允许重新评估睡前关闭的无线。
+        if userVisible { screenWakeObserved = true } // 解锁也能独立解除对单个亮屏通知的依赖。
+        guard pendingRecord != nil else { logger.notice("跳过无线恢复 来源=\(event, privacy: .public) 原因=无待恢复记录"); return } // 用户唤醒时即使没有凭据也能在持久日志中查到原因。
+        restoreIfAwake(event, recheck: true) // 显示输出与登录窗口可能在此通知之后才就绪。
+    } // 唤醒事件处理结束。
 
-    /// 只有屏幕唤醒才满足恢复门禁，锁屏亮起也可恢复而无需解锁。
-    func screensDidWake() { // 正常亮屏而非后台唤醒才能解除睡眠限制。
-        screenWakeObserved = true; awaitingScreenWake = false // 记录用户可见的唤醒。
-        restoreIfAwake() // 同时再检查实际显示器与盖子。
-    } // 正常亮屏回调结束。
+    /// 合并同一恢复记录的通知，持久记录有任务时的跳过原因，以及实际启动恢复的事件。
+    private func restoreIfAwake(_ event: String, recheck: Bool = false) { // 只有外部事件可以启动一组延迟复核。
+        guard let record = pendingRecord else { // 没有关闭记录时不读取硬件或启动复核。
+            logger.debug("跳过无线恢复 来源=\(event, privacy: .public) 原因=无待恢复记录") // 普通工位通知只写调试级别。
+            return // 没有需要恢复的设备。
+        } // 从这里起按同一个记录号串联日志。
+        let reason: String? // 区分正在执行的动作和显示条件。
+        if preparationTask != nil { reason = "正在准备关闭无线" } // 准备完成后会主动复核。
+        else if recoveryTask != nil { reason = "已有恢复任务正在执行" } // 多个通知只启动一次写入。
+        else if isBusy { reason = "正在操作无线设备" } // 例如手动恢复或软件电源操作。
+        else { reason = wakeBlocker(for: record) } // 没有其他任务时才读取硬件。
+        if let reason { // 保留被拦截的具体条件和触发来源。
+            logRecoverySkip(event, reason: reason, record: record) // 区分硬件未就绪和并发任务。
+            if recheck && recoveryArmed && !sleepInProgress && recoveryTask == nil { scheduleWakeRecheck(for: record.id) } // 事件到得早时短暂等候驱动。
+            return // 保留待恢复记录。
+        } // 当前条件可以启动自动恢复。
+        wakeRecheckTask?.cancel(); wakeRecheckTask = nil // 由实际恢复任务接管。
+        logger.notice("开始自动恢复无线 来源=\(event, privacy: .public) 记录=\(record.id.uuidString, privacy: .public) 待恢复Wi-Fi=\(record.wifiPending) 待恢复蓝牙=\(record.bluetoothPending)") // 可与后续两项读回结果对应。
+        recoveryTask = Task { [weak self] in // 主线程上一次只保留一个恢复任务。
+            guard let self else { return } // 协调器已经退出时结束。
+            await self.restore(automatic: true) // Wi-Fi 和蓝牙仍然各自保存恢复结果。
+            self.recoveryTask = nil // 放行之后的唤醒事件。
+            if Task.isCancelled && !self.observers.isEmpty { self.restoreIfAwake("上轮恢复取消后复核") } // 监听仍在运行时补查取消期间到达的唤醒。
+        } // 恢复任务建立完成。
+    } // 恢复触发判定结束。
+
+    /// 屏幕通知可能先于物理连接或可绘制状态，按递增间隔短暂复核同一条记录，空闲期间不轮询。
+    private func scheduleWakeRecheck(for id: UUID) { // 同一批显示和解锁事件共用计时任务。
+        guard wakeRecheckTask == nil else { return } // 重复通知不推迟已有复核。
+        wakeRecheckTask = Task { [weak self] in // 新睡眠可以取消剩余等待。
+            for delay in [500, 1000, 2000, 4000, 8000] { // 从半秒到八秒逐步让出显示器协商时间。
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return } // 被取消的旧任务不清空新任务。
+                guard let self else { return } // 协调器释放时结束等待。
+                guard self.pendingRecord?.id == id else { break } // 上一条凭据的计时器不能发起下一条恢复。
+                self.restoreIfAwake("唤醒后延迟复核") // 此入口不会再次安排下一组计时。
+                if Task.isCancelled { return } // 恢复已经开始或新的睡眠已经接管。
+            } // 有界复核完成。
+            self?.wakeRecheckTask = nil // 之后的真实事件仍可发起新一轮复核。
+        } // 延迟复核任务建立完成。
+    } // 有界复核安排结束。
+
+    /// 把触发源、当前设备进度与跳过原因一起写入系统日志，方便按记录号还原一次睡眠周期。
+    private func logRecoverySkip(_ event: String, reason: String, record: RadioRecoveryRecord) { // 共用入口覆盖启动前以及写入途中的跳过。
+        logger.notice("跳过无线恢复 来源=\(event, privacy: .public) 原因=\(reason, privacy: .public) 记录=\(record.id.uuidString, privacy: .public) 待恢复Wi-Fi=\(record.wifiPending) 待恢复蓝牙=\(record.bluetoothPending)") // 不记录网络名称及蓝牙设备信息。
+    } // 跳过日志写入结束。
+
+    /// 每次异步写入前后都检查自动任务是否被新睡眠打断，同时保留下次恢复所需的设备进度。
+    private func canContinueRecovery(automatic: Bool, stage: String) -> Bool { // 手动恢复和错误回滚沿用原来的独立路径。
+        guard automatic, let record = pendingRecord else { return true } // 手动恢复不受自动唤醒条件限制。
+        if Task.isCancelled { logRecoverySkip(stage, reason: "本轮恢复已取消", record: record); return false } // 新睡眠已经接管，两项进度留待下次核实。
+        if let reason = wakeBlocker(for: record) { // 执行期间显示器和盖子仍可能发生变化。
+            logRecoverySkip(stage, reason: reason, record: record) // 保留实际停止的位置与原因。
+            if !sleepInProgress { scheduleWakeRecheck(for: record.id) } // 显示状态临时变化时也可继续这条记录。
+            return false // 暂停后续写入。
+        } // 本次读写仍符合用户可见唤醒条件。
+        return true // 可以继续当前设备的恢复。
+    } // 执行中条件复核结束。
 
     /// 菜单中的手动恢复可处理部分失败，不需要再次睡眠或切换总开关。
     func restoreManually() async {
@@ -453,21 +516,21 @@ final class RadioRecoveryCoordinator {
         isBusy = true
         defer { isBusy = false }
         for attempt in 0..<3 {
-            if automatic && (Task.isCancelled || !canRestoreNormally) { return }
+            guard canContinueRecovery(automatic: automatic, stage: "本轮设备恢复前") else { return } // 每轮先核实仍可恢复。
             var errors: [String] = []
             if let record = pendingRecord, record.wifiPending {
                 do {
                     try await wifi.setPower(record.wifiRestorationPower, interfaceName: record.interfaceName)
-                    if automatic && (Task.isCancelled || !canRestoreNormally) { return }
+                    guard canContinueRecovery(automatic: automatic, stage: "Wi-Fi 写入后") else { return } // 避免把已被新睡眠覆盖的状态落盘。
                     var updated = record; updated.wifiPending = false; try save(updated)
                     report("Wi-Fi 已恢复")
                 } catch { errors.append("Wi-Fi：\(error.localizedDescription)") }
             }
-            if automatic && (Task.isCancelled || !canRestoreNormally) { return }
+            guard canContinueRecovery(automatic: automatic, stage: "蓝牙恢复前") else { return } // 两项设备之间再次确认。
             if let record = pendingRecord, record.bluetoothPending {
                 do {
                     try await bluetooth.setPower(record.bluetoothRestorationPower)
-                    if automatic && (Task.isCancelled || !canRestoreNormally) { return }
+                    guard canContinueRecovery(automatic: automatic, stage: "蓝牙写入后") else { return } // 只在条件仍成立时确认进度。
                     var updated = record; updated.bluetoothPending = false; try save(updated)
                     report("蓝牙已恢复")
                 } catch { errors.append("蓝牙：\(error.localizedDescription)") }
@@ -501,11 +564,11 @@ final class RadioRecoveryCoordinator {
     private func report(_ message: String) { logger.notice("\(message, privacy: .public)"); onStatusChange?(message) } // 用默认持久级别保存实际开关结果与错误，便于事后排查。
 
     /// 检查在线显示器状态；纯后台唤醒没有可绘制的亮屏，因此不能恢复无线。
-    nonisolated static func hasAwakeDisplay() -> Bool {
+    nonisolated static func hasAwakeDisplay(externalOnly: Bool) -> Bool { // 合盖时排除系统暂时保留的内屏。
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &displays, &count) == .success else { return false }
-        return displays.prefix(Int(count)).contains { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 }
+        return displays.prefix(Int(count)).contains { (!externalOnly || CGDisplayIsBuiltin($0) == 0) && CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 } // 只接受范围内已激活且可绘制的屏幕。
     }
 }
