@@ -233,11 +233,10 @@ final class RadioRecoveryCoordinator {
         dockState = state // 在唤醒或睡眠判断之前发布最新状态。
         if !lidPolicy.closed { wasDocked = false } // 开盖退出上一轮工位，避免下次合盖消费旧拔线。
         if lidPolicy.closed && state.externalDisplays > 0 && !state.onBattery { wasDocked = true } // 建立合盖、接电、外接屏工作的基线。
-        let detached = state.onBattery && state.externalDisplays == 0 // 两项都满足才表示所有工位线缆已断开。
         if changed || event == "合盖回调" { // 保存可排查决策的状态，同时避免重复硬件日志。
-            logger.notice("工位回调 来源=\(event, privacy: .public) 合盖=\(self.lidPolicy.closed) 物理外屏=\(state.externalDisplays) 电池供电=\(state.onBattery) 曾接工位=\(self.wasDocked) 无线管理=\(self.isEnabled())") // 这些条件解释只拔一根线时为何跳过。
+            logger.notice("工位回调 来源=\(event, privacy: .public) 合盖=\(self.lidPolicy.closed) 物理外屏=\(state.externalDisplays) 显示服务=\(state.displayServices) 电池供电=\(state.onBattery) 曾接工位=\(self.wasDocked) 无线管理=\(self.isEnabled())") // 对照物理状态和滞后的驱动数量可以定位拔线误判。
         } // 完成本次决策快照记录。
-        if wasDocked && detached { // 只有从接电外屏工位出发才消费这次拔线。
+        if wasDocked && state.isDetached { // 工位切换必须满足和睡前复核相同的两个条件。
             if lidPolicy.closed && isEnabled() { // 合盖且无线管理打开时才能新建任务。
                 let interrupted = pendingRecord?.requestSent == true ? nil : onUnrequestedSleep?() // 等待尚未发出的软件动作退出，避免两边同时写开关。
                 beginPreparation(trigger: .undocked, interruptedSoftware: interrupted) // 与即将睡眠事件共用同一份恢复记录和关闭任务。
@@ -257,6 +256,7 @@ final class RadioRecoveryCoordinator {
         let snapshot = try await wifi.snapshot()
         let originalBluetooth = try await bluetooth.powerOn()
         try Task.checkCancellation()
+        if trigger == .undocked { try confirmUndockedBeforeWrite() } // 两个驱动读回期间可能接回屏幕，落盘前再核实条件。
         let record = RadioRecoveryRecord(action: action, trigger: trigger, wifi: snapshot, bluetooth: originalBluetooth)
         try save(record)
         recoveryArmed = trigger != .software // 拔线和系统合盖均由外部事件直接建立恢复意图。
@@ -299,9 +299,9 @@ final class RadioRecoveryCoordinator {
         let state = DockConnectionMonitor.snapshot() // 在睡前直接读取硬件，不等待热插拔回调排队。
         var trigger: RadioSleepTrigger? // 只有已确认的合盖或工位拔线才新建关闭任务。
         if enabled && closed { // 外部普通睡眠继续沿用原有处理。
-            if wasDocked && (lidSleep || reason == "Clamshell Sleep" || (state?.externalDisplays == 0 && state?.onBattery == true)) { // 工位睡眠允许系统原因先到。
+            if wasDocked && (lidSleep || reason == "Clamshell Sleep" || state?.isDetached == true) { // 即将睡眠只提前启动复核，不能替代电池和端口条件。
                 trigger = .undocked // 准备时再复核最后一台屏和电池，两种拔线顺序都适用。
-            } else if (lidSleep || reason == "Clamshell Sleep") && (state?.externalDisplays == 0 || (state == nil && lidSleep)) { // 外屏为零时接受本轮原因；查询失败只沿用已确认的原合盖标记。
+            } else if (lidSleep || reason == "Clamshell Sleep") && state?.externalDisplays == 0 { // 普通合盖同样须明确没有物理外屏，未知状态不执行关闭。
                 trigger = .lid // 延续已有的合盖睡眠行为。
             } // 其余睡眠不创建无线任务。
         } // 睡眠来源判断结束。
@@ -310,11 +310,11 @@ final class RadioRecoveryCoordinator {
         requestWatchdog?.cancel(); screenWakeObserved = false; recoveryTask?.cancel()
         awaitingScreenWake = true // 从这一刻起，只有正常亮屏才能自动恢复。
         sleepCompletions.append(complete) // 即便拔线任务先开始，系统也要等该任务完成。
-        beginPreparation(trigger: trigger, confirmedLidSleep: reason == "Clamshell Sleep", interruptedSoftware: interruptedSoftware) // 复用拔线与睡眠的关闭入口。
+        beginPreparation(trigger: trigger, interruptedSoftware: interruptedSoftware) // 合盖睡眠和拔线通知统一执行工位复核。
     } // 真正睡眠的事件处理结束。
 
     /// 把拔线和睡眠合并为一次有时间上限的操作；已有准备任务接管所有后续系统回执。
-    private func beginPreparation(trigger: RadioSleepTrigger?, confirmedLidSleep: Bool = false, interruptedSoftware: Task<Void, Never>? = nil) { // 没有来源时只处理已有记录。
+    private func beginPreparation(trigger: RadioSleepTrigger?, interruptedSoftware: Task<Void, Never>? = nil) { // 没有来源时只处理已有记录。
         if let preparationTask { // 处理通知倒序或同一批重复通知。
             logger.notice("合并关闭请求：已有准备任务，待确认睡眠通知=\(self.sleepCompletions.count)") // 日志中可区分复用与跳过。
             if preparationTask.isCancelled { finishSleepNotifications() } // 超时后的迟到通知不再等待驱动。
@@ -341,25 +341,25 @@ final class RadioRecoveryCoordinator {
             await interruptedSoftware?.value
             do {
                 try Task.checkCancellation()
-                if trigger == .undocked && self.pendingRecord == nil { // 只给新的拔线任务复核即将发生的电源与拓扑切换。
-                    var state = DockConnectionMonitor.snapshot() // 优先使用实时硬件状态。
-                    if state?.externalDisplays != 0 || state?.onBattery != true { // 睡眠通知可能早于电池及物理端口移除。
-                        try await Task.sleep(nanoseconds: 800_000_000) // 仅在这一轮睡前等待一次，仍计入八秒总预算。
-                        state = DockConnectionMonitor.snapshot() // 短暂等待后重新核实两条线均已拔掉。
-                    } // 完成睡前的一次性复核。
+                if trigger == .undocked || self.pendingRecord?.trigger == .undocked { // 新任务和中途重试都不能绕过实际外屏及供电状态。
+                    var state = DockConnectionMonitor.snapshot() // 端口已断开时立即继续。
+                    for _ in 0..<8 { // 仅在本轮准备阶段留出最多一点六秒让两根线和供电状态依次到达。
+                        if state?.isDetached == true { break } // 任一轮确认两项条件便结束等待。
+                        try await Task.sleep(nanoseconds: 200_000_000) // 可取消的等待计入原有八秒睡眠预算。
+                        state = DockConnectionMonitor.snapshot() // 直接核实物理热插拔状态，不等待显示服务销毁。
+                    } // 确认窗口结束后采用最后的硬件读数。
                     let closed = SystemSleepMonitor.lidState()?.closed == true // 在异步等待结束后再次确认没有开盖。
-                    guard self.isEnabled(), closed, state?.externalDisplays == 0, state?.onBattery == true || confirmedLidSleep else { // 电池回调滞后时允许本轮已确认的合盖睡眠接管，仍有物理外屏则始终跳过。
-                        self.logger.notice("跳过工位关闭：复核合盖=\(closed) 管理=\(self.isEnabled()) 外屏=\(state?.externalDisplays ?? -1) 电池=\(String(describing: state?.onBattery), privacy: .public) 系统合盖睡眠=\(confirmedLidSleep)") // 保留每项条件的最终值。
+                    guard self.isEnabled(), closed, state?.isDetached == true else { // 有一台外屏、仍在接电或数据未知时均放行睡眠并保留无线。
+                        self.logger.notice("跳过工位关闭：复核合盖=\(closed) 管理=\(self.isEnabled()) 物理外屏=\(state?.externalDisplays ?? -1) 显示服务=\(state?.displayServices ?? -1) 电池=\(String(describing: state?.onBattery), privacy: .public)") // 记录跳过时的物理和驱动计数。
                         return // 由统一出口放行系统睡眠。
                     } // 确认用户已经合盖离开工位。
-                    self.wasDocked = false // 消费工位历史，后台维护唤醒不会重复创建拔线任务。
                 } // 普通合盖无需等待供电变化。
                 if let existing = self.pendingRecord {
                     if self.isEnabled() || !existing.requestSent {
                         self.isBusy = true
                         defer { self.isBusy = false }
                         var reset = existing
-                        if let trigger { reset.trigger = trigger } // 保存最新外部动作的恢复条件。
+                        if let trigger, reset.trigger != .undocked { reset.trigger = trigger } // 重试拔线记录时保留端口和电池限制。
                         reset.requestSent = true
                         reset.wifiPending = true; reset.bluetoothPending = reset.originalBluetoothPowerOn != nil
                         try self.save(reset)
@@ -391,14 +391,26 @@ final class RadioRecoveryCoordinator {
         for complete in completions { complete() } // 每个系统通知恰好放行一次。
     } // 睡眠回执处理结束。
 
-    /// 操作之间检查取消，避免窗口结束后的迟到任务继续关闭另一台设备。
+    /// 在异步驱动操作之间同步复核工位；重新插线时停止后续关闭，已产生的记录交由恢复流程处理。
+    private func confirmUndockedBeforeWrite() throws { // 与硬件通知使用同一物理计数和电池判定。
+        let state = DockConnectionMonitor.snapshot() // 只在即将写入设备或恢复记录时读取最新值。
+        guard isEnabled(), SystemSleepMonitor.lidState()?.closed == true, state?.isDetached == true else { // 未知、接电、开盖及剩余外屏都阻止写入。
+            logger.notice("停止本轮拔线关闭：物理外屏=\(state?.externalDisplays ?? -1) 显示服务=\(state?.displayServices ?? -1) 电池=\(String(describing: state?.onBattery), privacy: .public)") // 记录两次驱动调用之间发生的变化。
+            throw CancellationError() // 上层统一处理已有凭据并确认系统睡眠。
+        } // 仍然处于合盖、电池和零外屏状态。
+    } // 工位写前复核结束。
+
+    /// 操作之间检查取消及拔线条件，避免窗口结束或外屏接回后继续关闭另一台设备。
     private func closeRadios(_ record: RadioRecoveryRecord) async throws {
         try Task.checkCancellation()
+        if record.trigger == .undocked { try confirmUndockedBeforeWrite() } // 也覆盖已有记录被系统睡眠接管的分支。
         try await wifi.setPower(false, interfaceName: record.interfaceName)
         try Task.checkCancellation()
+        if record.trigger == .undocked { try confirmUndockedBeforeWrite() } // 等待 Wi-Fi 关闭期间哪怕只接回一台屏也不再关闭蓝牙。
         if record.originalBluetoothPowerOn != nil { try await bluetooth.setPower(false) }
         try Task.checkCancellation()
         closedRecordID = record.id // 只有两个关闭操作都返回成功后才能复用。
+        if record.trigger == .undocked && dockState?.isDetached == true { wasDocked = false } // 两项关闭成功后才消费工位历史，快速重新接回的工位基线继续有效。
     }
 
     /// 正常恢复必须有亮屏事件和实时亮屏；合盖来源允许开盖或转入系统认可的合盖工作模式。
